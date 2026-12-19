@@ -1,4 +1,4 @@
-name: Verify the documented installer link and identify the client entry page
+name: Check for the student sign-in option in the relay browser
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797679362 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797679432 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -40,48 +40,74 @@ jobs:
           base="$HOME/.local/share/vpn-client-downloads"
           test -O "$base" && test ! -L "$base" && test "$(stat -c %a "$base")" = 700 || exit 44
           cd "$base"
-          test -f gateway && test -f check_vpn.py && test ! -e '/tmp/endpoint-check.J8AsRA2PIqHQ/temp.pem' || exit 51
-          python3 -I - <<'PAGES'
-          from urllib.parse import urlsplit
-          from pathlib import Path
-          import re
+          test -f gateway && test -f check_vpn.py || exit 51
+          python3 -I - <<'CODE'
           from playwright.sync_api import sync_playwright
-          host=Path("gateway").read_text().strip()
-          assert re.fullmatch(r"[a-z0-9]{4}\.vpn\.sse\.cisco\.com",host)
-          def summarize(browser,url):
-              pg=browser.new_page(accept_downloads=False)
-              r=None
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          import re
+          def place(pg):
+              u=urlsplit(pg.url)
+              if u.scheme!='https':return 'other'
+              d=u.hostname or ''
+              for end,tag in [('cisco.com','cisco'),('nus.edu.sg','nus'),('onbmc.com','ask'),('microsoftonline.com','ms')]:
+                  if d==end or d.endswith('.'+end):return tag
+              return 'other'
+          def summarize(pg):
+              loc=place(pg)
+              if loc=='other':return loc
+              if pg.locator('input[type=password]:visible').count():return loc+'_password'
+              if pg.locator('input[type=email]:visible,input[name=loginfmt]:visible').count():return loc+'_username'
+              if pg.locator('input[type=text]:visible').count():return loc+'_textfield'
+              body=pg.locator("body").inner_text(timeout=4500).lower()
+              for what,tag in [('authenticator','mfa'),('choose an account','choose'),('pick an account','choose'),('redirect','redirect'),('sign in','signin'),('log in','login'),('denied','denied'),('error','error')]:
+                  if what in body:return loc+'_'+tag
+              return loc+'_other'
+          def waitlogin(pg):
               try:
-                  r=pg.goto(url,wait_until="domcontentloaded",timeout=28000)
-                  try:pg.wait_for_load_state("networkidle",timeout=9500)
+                  pg.locator('input[type=password]:visible,input[type=email]:visible,input[type=text]:visible').first.wait_for(state="visible",timeout=14000)
+              except Exception:pass
+              return summarize(pg)
+          def go(b,url,cisco=False):
+              pg=b.new_page(accept_downloads=False)
+              try:
+                  pg.goto(url,wait_until="domcontentloaded",timeout=35000)
+                  if not cisco:return waitlogin(pg)
+                  try:pg.locator('select:visible').first.wait_for(timeout=7000)
                   except Exception:pass
-                  domain=urlsplit(pg.url).hostname or ""
-                  where="other"
-                  for end,name in [("cisco.com","cisco"),("nus.edu.sg","nus"),("onbmc.com","ask"),("microsoftonline.com","ms")]:
-                      if domain==end or domain.endswith("."+end):where=name;break
-                  if where in ("other","ms"):return where
-                  if pg.locator('input[type="password"]:visible,input[type="email"]:visible,input[name="loginfmt"]:visible').count():return where+"_login"
-                  # Only unauthenticated publicly displayed status labels. No addresses, credentials, links or reference numbers.
-                  title=pg.title()
-                  body=pg.locator("body").inner_text(timeout=4500)[:900]
-                  if any(s in body.lower() for s in ("authenticator","verification code","sign-in request")):return where+"_verification"
-                  labels=" ".join([title,body])
-                  labels=re.sub(r"\S*(?:https?://|[@=]|[0-9]|\.com|\.sg)\S*"," ",labels)
-                  words=re.findall(r"\b[A-Za-z]{2,16}\b",labels)
-                  return (where+"_"+str(r.status if r else 0)+"_"+"_".join(words))[:98]
+                  if place(pg)!='cisco':return waitlogin(pg)
+                  selectors=pg.locator('select:visible')
+                  if selectors.count()!=1:return "no_group_"+waitlogin(pg)
+                  group=selectors.first
+                  labels=group.locator('option').all_text_contents()
+                  student=[i for i,v in enumerate(labels) if re.search(r"\bstudents?\b",v,re.I)]
+                  detail="groups"+str(len(labels))+"_match"+str(len(student))
+                  if len(student)!=1:return detail
+                  i=student[0]
+                  if group.locator("option:checked").count()!=1 or group.locator("option:checked").inner_text().strip()!=labels[i].strip():
+                      group.select_option(index=i,timeout=6500)
+                      try:pg.wait_for_load_state('networkidle',timeout=7000)
+                      except Exception:pass
+                  if place(pg)=="cisco":
+                      entry=pg.get_by_role("button",name=re.compile(r"^\s*(Log\s*in|Log\s*on|Sign\s*in|Continue|Next|OK)\s*$",re.I))
+                      if entry.count()==1 and entry.is_visible() and not pg.locator('input[type=password]:visible').count():
+                          entry.click(timeout=8000)
+                          detail+="_selected"
+                      else:detail+="_buttons"+str(pg.get_by_role("button").count())
+                  return detail+"_"+waitlogin(pg)
               except Exception as e:
                   return "timeout" if "timeout" in str(e).lower() else "unavailable"
               finally:pg.close()
+          host=Path("gateway").read_text().strip()
+          assert re.fullmatch(r"[a-z0-9]{4}\.vpn\.sse\.cisco\.com",host)
           with sync_playwright() as p:
               b=p.firefox.launch(headless=True)
-              one=summarize(b,"https://"+host+"/")
-              two=summarize(b,"https://nusit-dwp.onbmc.com/dwp/app/#/knowledge/KBA00027608/rkm")
-              print("CHECK",one,two)
+              print("CHECK",go(b,"https://"+host+"/",True),go(b,"https://nusit-dwp.onbmc.com/dwp/app/#/knowledge/KBA00027608/rkm"))
               b.close()
-          PAGES
+          CODE
           READ_ONLY
           rc=0
-          timeout 135s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 180s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
