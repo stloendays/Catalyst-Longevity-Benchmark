@@ -1,0 +1,34 @@
+name: One-time client compatibility check
+on:
+  push:
+    branches: [ops/relay-client-readiness]
+    paths: [.github/workflows/relay-client-readiness.yml]
+permissions: {}
+jobs:
+  compatibility:
+    if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: [self-hosted, linux, x64, rhocodec]
+    timeout-minutes: 2
+    steps:
+      - name: Verify local host identity and existing client only
+        shell: bash
+        run: |
+          test "$(date -u +%s)" -lt 1797664530 || { echo 'Test window closed.'; exit 1; }
+          set -eu
+          pub=/etc/ssh/ssh_host_ed25519_key.pub
+          test -r "$pub" || { echo 'No local host identity confirmation.'; exit 41; }
+          actual=$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')
+          [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
+          echo 'Matched the expected relay host.'
+          if test -x /opt/cisco/secureclient/bin/vpn || test -x /opt/cisco/anyconnect/bin/vpn; then
+            echo 'Cisco VPN command line present.'
+          else
+            echo 'Standard Cisco VPN executable not found.'
+          fi
+          if test -f /etc/debian_version; then echo 'Debian family.'
+          elif test -f /etc/redhat-release; then echo 'RPM family.'
+          else echo 'Distribution family unconfirmed.'; fi
+          if test -c /dev/net/tun; then echo 'TUN device present.'; else echo 'TUN device unavailable.'; fi
+          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpnagentd.service 2>/dev/null; then
+            echo 'Existing vpnagentd service active.'
+          else echo 'No active vpnagentd service confirmed.'; fi
