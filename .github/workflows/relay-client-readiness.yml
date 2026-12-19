@@ -1,0 +1,207 @@
+name: Verify existing SSH route without a VPN change
+on:
+  push:
+    branches: [ops/relay-client-readiness]
+    paths: [.github/workflows/relay-client-readiness.yml]
+permissions: {}
+jobs:
+  compatibility:
+    if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the relay and request a private PBS snapshot via the existing alias
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test "$(date -u +%s)" -lt 1797665369 || { echo 'Test window closed.'; exit 1; }
+          [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" >"$work/identity"
+          unset DEPLOY_KEY
+          # Only read the fixed server destination in the approved deployment manifest. Never execute it.
+          curl -qfsS --proto '=https' --max-time 15 'https://raw.githubusercontent.com/stloendays/Catalyst-Longevity-Benchmark/bf51801b3b04348a2be3c7f18edb249f417dd7ca/.github/workflows/server-inspection-2.yml' >"$work/manifest"
+          [[ "$(git hash-object "$work/manifest")" == 'e45197fb8f07b23ec3301a5f3546d55e8935e787' ]] || { echo 'Manifest mismatch.'; exit 13; }
+          dest=$(grep -Eo '[a-zA-Z0-9_-]+@([0-9]{1,3}\.){3}[0-9]{1,3}' "$work/manifest")
+          [[ $dest =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*@([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || exit 14
+          printf 'verified-relay ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINisKMYS44D2JChDs+NfvPxDBfunLT/ehNgQD4dqiXvR\n' >"$work/hosts"
+          cat >"$work/check" <<'READ_ONLY'
+          set -eu
+          pub=/etc/ssh/ssh_host_ed25519_key.pub
+          test -r "$pub" || { echo 'No local host identity confirmation.'; exit 41; }
+          actual=$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')
+          [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
+          echo 'Matched the expected relay host.'
+          # Use only the preconfigured destination. Do not change hosts, credentials or forwarding.
+          opts=(-n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectionAttempts=1 -o ConnectTimeout=15 -o ControlMaster=no -o ControlPath=none)
+          route=$(ssh -G "${opts[@]}" vanda 2>/dev/null | awk '
+          $1=="hostname" {host=$2}
+          $1=="port" {port=$2}
+          ($1=="proxyjump"||$1=="proxycommand") && $2!="none" {proxy=1}
+          END {
+           if(proxy) print "via_proxy"
+           else if(host=="localhost"||host=="::1"||host~/^127\./) print port==2222?"loopback_2222":"loopback"
+           else if(host=="vanda") print "short_name"
+           else if(host~/\.nus\.edu\.sg\.?$/) print "nus_hostname"
+           else if(host!="") print "configured_host"
+           else print "no_config"
+          }')
+          if [ "$route" = no_config ]; then printf 'CHECK no_config config_error\n'; exit 0; fi
+          readcmd=$(cat <<'INTERNAL_PBS'
+          set -eu
+          me=$(id -un)
+          command -v qstat >/dev/null || exit 42
+          printf 'VD1-PBS\n'
+          date -u '+%Y-%m-%dT%H:%M:%SZ'
+          qstat -u "$me" || exit 43
+          printf '\nVD1-PBS-END\n'
+          dir="/scratch/$me/Dynamic_SMSI_stage7_first_CH_cleavage_20261015/monitor"
+          # A missing report is independent of a valid PBS query.
+          piece() {
+            printf 'VD1-%s\n' "$1"
+            if [ -f "$2" ] && [ -r "$2" ] && [ ! -L "$2" ]; then
+              before=$(stat -c '%y:%s' "$2" 2>/dev/null || :)
+              stamp=$(stat -c %Y "$2" 2>/dev/null || :)
+              printf '%s\n' "$stamp"
+              if [ "$1" = HUB ]; then
+                head -c 262144 "$2" | sed -n '/^===HUB===$/,/^===FLAGS===$/p' | head -c 98304 || :
+              else
+                head -c 16384 "$2" || :
+              fi
+              after=$(stat -c '%y:%s' "$2" 2>/dev/null || :)
+              if [ -n "$before" ] && [ "$before" = "$after" ]; then printf '\nVD1-STABLE'; fi
+            fi
+            printf '\nVD1-%s-END\n' "$1"
+          }
+          piece STATUS "$dir/status_latest.md"
+          piece HUB "$dir/server/last_run.txt"
+          printf 'VD1-FINISHED\n'
+          INTERNAL_PBS
+          )
+          rc=0
+          data=$(timeout -k 5s 65s ssh "${opts[@]}" vanda "$readcmd" 2>&1) || rc=$?
+          if [ "$rc" = 0 ] && printf '%s\n' "$data" | grep -qx 'VD1-FINISHED'; then
+            reason=pbs_ok
+          elif [ "$rc" = 42 ]; then reason=no_pbs
+          elif [ "$rc" = 43 ]; then reason=query_failed
+          elif [ "$rc" = 124 ]; then reason=timeout
+          else
+            case "$data" in
+              *'Connection refused'*|*'connection refused'*) reason=refused ;;
+              *'Could not resolve hostname'*|*'Name or service not known'*) reason=unresolved ;;
+              *'Host key verification failed'*|*'IDENTIFICATION HAS CHANGED'*) reason=host_not_verified ;;
+              *'Permission denied'*|*'Authentication failed'*) reason=auth_failed ;;
+              *'timed out'*) reason=timeout ;;
+              *'No route to host'*|*'Network is unreachable'*) reason=no_route ;;
+              *) reason=incomplete ;;
+            esac
+          fi
+          printf 'CHECK %s %s\n' "$route" "$reason"
+          if [ "$reason" = pbs_ok ]; then printf '%s\n' "$data"; fi
+          READ_ONLY
+          rc=0
+          timeout 100s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
+            -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
+            -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
+          rm -f -- "$work/identity"
+          if (( rc != 0 )); then
+            if grep -Eqi 'host key verification failed|identification has changed' "$work/errors"; then echo '::error::Host verification failed.'
+            elif grep -qi 'permission denied' "$work/errors"; then echo '::error::Deployment authorization unavailable.'
+            elif grep -qi 'Connection refused' "$work/errors"; then echo '::error::Deployment connection refused.'
+            else echo "::error::Check unavailable (exit $rc)"; fi
+            exit 1
+          fi
+          grep -Fxq 'Matched the expected relay host.' "$work/out" || { echo '::error::No verified relay response.'; exit 15; }
+          echo 'Matched the expected relay host.'
+          cat > "$work/report-public" <<'PUB'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuSBjWBkxVBCbZ0ZZo+VG
+          kqJkxIbKoIe6QhycquHOxgHYS36bTas2rVy1qMlCstgCdDE40LD5IP6TIGDuZn2y
+          TiDtGD3BHqKTPnPFKERRpZaDx9JGj4Oiut8i4AC7LseWHaoFF5cYfxJ2u7Jx0EDS
+          hQ/E4Tk6ZYPb4NWicLj0Ay494fyKEhw4EuO+z2TNCtwtJsvRjqDm2WkZnQjjdqGA
+          /zf59SlhuMe7FjiLUBjjZ4e1djtzLEECByo1isscRF1/SA9OtebB7BrROcQiNtL+
+          RVDxK3BXwF5aIC87fZgNy5AXXdMLlM4wkk1tH/vi5VMi2HuT4wVdKx4emuwNe6hG
+          gSBLLp+PN9b3hSaVRTQuz+nNdjFCyynEG0wWc/3pnxGeiGLObtdVm2G4S8eULxGA
+          tRPSw4U9YtC7TPJSynhHLFr8AdLouib8aBNao7aZ83xyOSZxRHnpKaM5TB4Gi+cc
+          C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
+          -----END PUBLIC KEY-----
+          PUB
+          grep -E '^CHECK [a-zA-Z0-9_-]{1,30} [a-zA-Z0-9_-]{1,30}$' "$work/out" > "$work/report"
+          test "$(wc -l <"$work/report")" -eq 1
+          openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
+          echo "Route report $(base64 -w0 "$work/sealed")"
+          if ! grep -Eq '^CHECK [a-zA-Z0-9_-]+ pbs_ok$' "$work/report"; then
+            echo '::error::The configured SSH route did not return a valid queue. No VPN or job settings changed.'
+            exit 18
+          fi
+          cat > "$work/seal.js" <<'VD_NODE'
+          // Use only the runner's built-in crypto. Never print raw input or SSH diagnostics.
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          function parse(text) {
+            const str = '\n' + text.replace(/\r\n/g, '\n');
+            if (!str.includes('\nVD1-FINISHED\n')) throw new Error();
+            function section(key) {
+              const a = '\nVD1-' + key + '\n', b = '\nVD1-' + key + '-END\n';
+              const start = str.indexOf(a);
+              const end = str.indexOf(b, start+a.length);
+              if (start < 0 || end < 0 || start !== str.lastIndexOf(a) || end !== str.lastIndexOf(b)) throw new Error();
+              return str.slice(start+a.length, end);
+            }
+            function optional(key) {
+              try {
+                const result = /^(\d{9,11})\n([\s\S]*)\nVD1-STABLE$/.exec(section(key));
+                if (result && result[2].trim()) return [new Date(Number(result[1])*1000).toISOString(), result[2].trim()];
+              } catch {}
+              return [null, ''];
+            }
+            const pbsOut = section('PBS');
+            const sampled_at = pbsOut.split('\n')[0];
+            if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(sampled_at) || !Number.isFinite(Date.parse(sampled_at))) throw new Error();
+            if (Math.abs(Date.now()-Date.parse(sampled_at)) > 15*60*1000) throw new Error();
+            const pbs = pbsOut.slice(sampled_at.length).trim();
+            const [report_mtime, report] = optional('STATUS');
+            let [hub_mtime, txt] = optional('HUB');
+            let hub = null;
+            try {
+              const match = /^===HUB===\s*([\s\S]+?)\s*===FLAGS===$/.exec(txt);
+              const src = JSON.parse(match[1]);
+              const strings = val => Array.isArray(val) ? val.filter(x=>typeof x==='string').slice(0,80).map(s=>s.slice(0,600)) : [];
+              const notes = strings(src.notes), attention = strings(src.attention);
+              const data = {headline: String(src.headline || '').slice(0,300), notes, attention};
+              if (Array.isArray(src.table?.cols) && Array.isArray(src.table?.rows)) {
+                data.table = {cols:strings(src.table.cols),rows:src.table.rows.filter(Array.isArray).slice(0,60).map(row=>row.slice(0,20).map(c=>String(c??'').slice(0,160)))};
+              }
+              if (data.headline || notes.length || attention.length || data.table?.rows.length) hub=data;
+            } catch {}
+            if (!hub) hub_mtime=null;
+            const doc = {version:1, sampled_at, run_id:process.env.GITHUB_RUN_ID, attempt:process.env.GITHUB_RUN_ATTEMPT, pbs, report_mtime, report, hub_mtime, hub};
+            const bytes = () => Buffer.from(JSON.stringify(doc));
+            // Keep one complete record, small enough for a log line. Do not truncate the live queue.
+            if (bytes().length > 38000 && hub) delete hub.table;
+            if (bytes().length > 38000) { doc.report = ''; doc.report_mtime = null; }
+            if (bytes().length > 38000) { doc.hub = null; doc.hub_mtime = null; }
+            if (bytes().length > 38000) throw new Error();
+            return bytes();
+          }
+          try {
+            const clear = parse(fs.readFileSync(process.argv[2], 'utf8'));
+            const pub = fs.readFileSync(process.argv[3]);
+            const session = crypto.randomBytes(32);
+            const wrapped = crypto.publicEncrypt({key:pub,oaepHash:'sha256',padding:crypto.constants.RSA_PKCS1_OAEP_PADDING}, session);
+            const iv = crypto.randomBytes(12), enc = crypto.createCipheriv('aes-256-gcm', session, iv);
+            const data = Buffer.concat([enc.update(clear),enc.final(),enc.getAuthTag()]);
+            const record = 'VD1.'+[wrapped,iv,data].map(b=>b.toString('base64url')).join('.');
+            console.log(record);
+          } catch {
+            console.error('::error::Could not verify and seal the status report');
+            process.exitCode=1;
+          }
+          VD_NODE
+          node "$work/seal.js" "$work/out" "$work/report-public"
+          echo 'A read-only PBS response was verified and encrypted.'
