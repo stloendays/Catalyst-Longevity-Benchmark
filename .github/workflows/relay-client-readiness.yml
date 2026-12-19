@@ -1,4 +1,4 @@
-name: Stage Ubuntu VPN client package and check the institutional installer page
+name: Verify Ubuntu package and check institutional download availability
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797678926 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797678960 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -37,11 +37,14 @@ jobs:
           [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
           echo 'Matched the expected relay host.'
           umask 077
+          trap 'exit $((90 + LINENO))' ERR
           export LC_ALL=C DEBIAN_FRONTEND=noninteractive
           test "$(dpkg --print-architecture)" = amd64
           d="$HOME/.local/share/vpn-client-downloads"
-          mkdir -p "$d"
-          test -O "$d" && test ! -L "$d" && test "$(stat -c %a "$d")" = 700
+          mkdir -m 700 -p "$d"
+          test -O "$d"
+          test ! -L "$d"
+          if test "$(stat -c %a "$d")" != 700; then d=$(mktemp -d "$HOME/vpn-downloads.XXXXXXXX"); fi
           cd "$d"
           tmp=$(mktemp -d "$d/.fetch.XXXXXXXX")
           trap 'rm -rf -- "$tmp"' EXIT
@@ -87,6 +90,7 @@ jobs:
             elif grep -Eqi 'login.microsoftonline|sign in to your account|samlrequest|single sign.on|loginform' html; then page=sso
             elif grep -Eqi '<script' html; then page=script; fi
           fi
+          cd "$d"
           printf 'CHECK %s %s %s %s %s %s %s %s %s %s\n' "$state" "$web" "$cache" "$role" "$gui" "$space" "$tun" "$response" "$code" "$page"
           # The organization name is private. This disposable encryption key is not a login identity.
           umask 077
