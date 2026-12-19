@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797664584 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797664624 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -36,18 +36,22 @@ jobs:
           actual=$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')
           [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
           echo 'Matched the expected relay host.'
-          if test -x /opt/cisco/secureclient/bin/vpn || test -x /opt/cisco/anyconnect/bin/vpn; then
-            echo 'Cisco VPN command line present.'
-          else
-            echo 'Standard Cisco VPN executable not found.'
+          get_field() {
+            awk -F= -v k="$1" '$1==k {gsub(/"/,"",$2);print $2;exit}' /etc/os-release
+          }
+          family=$(get_field ID)
+          release=$(get_field VERSION_ID)
+          arch=$(uname -m)
+          test -n "$family" && test -n "$release" || exit 43
+          pulse=no
+          if test -x /usr/local/pulse/PulseClient.sh || test -x /opt/pulsesecure/bin/pulselauncher || test -x /opt/ivanti/secure-access-client/bin/pulselauncher; then pulse=present; fi
+          cisco=no
+          if test -x /opt/cisco/secureclient/bin/vpn || test -x /opt/cisco/anyconnect/bin/vpn; then cisco=present; fi
+          if command -v dpkg-query >/dev/null 2>&1; then
+            if dpkg-query -W -f='${Status}\n' 'pulsesecure*' 'ivanti*secure*' 2>/dev/null | grep -Fxq "install ok installed"; then pulse=present; fi
+            if dpkg-query -W -f='${Status}\n' 'cisco-secure-client-vpn*' 'cisco-anyconnect-vpn*' 2>/dev/null | grep -Fxq "install ok installed"; then cisco=present; fi
           fi
-          if test -f /etc/debian_version; then echo 'Debian family.'
-          elif test -f /etc/redhat-release; then echo 'RPM family.'
-          else echo 'Distribution family unconfirmed.'; fi
-          if test -c /dev/net/tun; then echo 'TUN device present.'; else echo 'TUN device unavailable.'; fi
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpnagentd.service 2>/dev/null; then
-            echo 'Existing vpnagentd service active.'
-          else echo 'No active vpnagentd service confirmed.'; fi
+          printf 'CHECK %s %s %s %s %s\n' "$family" "$release" "$arch" "$pulse" "$cisco"
           READ_ONLY
           rc=0
           timeout 50s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
@@ -64,7 +68,20 @@ jobs:
           fi
           grep -Fxq 'Matched the expected relay host.' "$work/out" || { echo '::error::No verified relay response.'; exit 15; }
           echo 'Matched the expected relay host.'
-          if grep -Fxq 'Cisco VPN command line present.' "$work/out"; then echo 'Standard client found.'; else echo 'Standard client not confirmed.'; fi
-          if grep -Fxq 'Existing vpnagentd service active.' "$work/out"; then echo 'Client service active.'; else echo 'No active client service confirmed.'; fi
-          if grep -Fxq 'TUN device present.' "$work/out"; then echo 'Device prerequisite present.'; else echo 'Device prerequisite not confirmed.'; fi
-          if grep -Fxq 'Debian family.' "$work/out" || grep -Fxq 'RPM family.' "$work/out"; then echo 'Recognized distribution family.'; else echo 'Platform family not confirmed.'; fi
+          cat > "$work/report-public" <<'PUB'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuSBjWBkxVBCbZ0ZZo+VG
+          kqJkxIbKoIe6QhycquHOxgHYS36bTas2rVy1qMlCstgCdDE40LD5IP6TIGDuZn2y
+          TiDtGD3BHqKTPnPFKERRpZaDx9JGj4Oiut8i4AC7LseWHaoFF5cYfxJ2u7Jx0EDS
+          hQ/E4Tk6ZYPb4NWicLj0Ay494fyKEhw4EuO+z2TNCtwtJsvRjqDm2WkZnQjjdqGA
+          /zf59SlhuMe7FjiLUBjjZ4e1djtzLEECByo1isscRF1/SA9OtebB7BrROcQiNtL+
+          RVDxK3BXwF5aIC87fZgNy5AXXdMLlM4wkk1tH/vi5VMi2HuT4wVdKx4emuwNe6hG
+          gSBLLp+PN9b3hSaVRTQuz+nNdjFCyynEG0wWc/3pnxGeiGLObtdVm2G4S8eULxGA
+          tRPSw4U9YtC7TPJSynhHLFr8AdLouib8aBNao7aZ83xyOSZxRHnpKaM5TB4Gi+cc
+          C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
+          -----END PUBLIC KEY-----
+          PUB
+          grep -E '^CHECK [a-zA-Z0-9_.-]{1,20} [a-zA-Z0-9_.-]{1,20} [a-zA-Z0-9_.-]{1,20} (present|no) (present|no)$' "$work/out" > "$work/report"
+          test "$(wc -l <"$work/report")" -eq 1
+          openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
+          echo "Compatibility report $(base64 -w0 "$work/sealed")"
