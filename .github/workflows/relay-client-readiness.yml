@@ -1,4 +1,4 @@
-name: Check for the student sign-in option in the relay browser
+name: Check the public group labels for the exact institutional student profile
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -8,7 +8,7 @@ jobs:
   compatibility:
     if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
       - name: Check designated deployment target and fixed SSH host identity
         shell: bash
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797679432 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797679492 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -80,9 +80,11 @@ jobs:
                   if selectors.count()!=1:return "no_group_"+waitlogin(pg)
                   group=selectors.first
                   labels=group.locator('option').all_text_contents()
-                  student=[i for i,v in enumerate(labels) if re.search(r"\bstudents?\b",v,re.I)]
+                  choices=[re.sub(r'[^a-z0-9]', '',v.lower()) for v in labels]
+                  student=[i for i,v in enumerate(choices) if v in ["nusstudent","nusstudentvpn","nusstudents","nusstudentsvpn","nusvpnstudent","nusvpnstudents","nusstu","nusstuvpn","student","students","studentvpn","studentsvpn"]]
+                  related=[re.sub(r"[^a-zA-Z0-9_-]","_",v)[:37] for v,n in zip(labels,choices) if n.startswith(("nus","nationaluniversityofsingapore",host.split('.')[0])) or 'nusstudent' in n]
                   detail="groups"+str(len(labels))+"_match"+str(len(student))
-                  if len(student)!=1:return detail
+                  if len(student)!=1:return detail+'_'+'_'.join(related)[:104]+'_'+str(sum('student' in n for n in choices))
                   i=student[0]
                   if group.locator("option:checked").count()!=1 or group.locator("option:checked").inner_text().strip()!=labels[i].strip():
                       group.select_option(index=i,timeout=6500)
@@ -102,12 +104,12 @@ jobs:
           assert re.fullmatch(r"[a-z0-9]{4}\.vpn\.sse\.cisco\.com",host)
           with sync_playwright() as p:
               b=p.firefox.launch(headless=True)
-              print("CHECK",go(b,"https://"+host+"/",True),go(b,"https://nusit-dwp.onbmc.com/dwp/app/#/knowledge/KBA00027608/rkm"))
+              print("CHECK",go(b,"https://"+host+"/",True))
               b.close()
           CODE
           READ_ONLY
           rc=0
-          timeout 180s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 110s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
@@ -134,7 +136,7 @@ jobs:
           C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
           -----END PUBLIC KEY-----
           PUB
-          grep -E '^CHECK [a-zA-Z0-9_ ]{3,205}$' "$work/out" > "$work/report"
+          grep -E '^CHECK [a-zA-Z0-9_ -]{3,205}$' "$work/out" > "$work/report"
           test "$(wc -l <"$work/report")" -eq 1
           openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
           echo "Compatibility report $(base64 -w0 "$work/sealed")"
