@@ -1,4 +1,4 @@
-name: Confirm whether the relay client supports the advertised student profile
+name: Verify the relay health check without authenticating
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -8,7 +8,7 @@ jobs:
   compatibility:
     if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 4
     steps:
       - name: Check designated deployment target and fixed SSH host identity
         shell: bash
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797679581 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797679687 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -42,178 +42,46 @@ jobs:
           cd "$base"
           test -f gateway && test -f check_vpn.py || exit 51
           set -C
-          cat >student_check.py <<'CODE'
-          import os,re,sys,pathlib,subprocess,signal,shutil,tempfile
-          from urllib.parse import urlsplit
+          cat >relay_status.py <<'STATUS_CHECK'
+          """Offline VPN client inventory plus one normal DNS resolution, without login attempts."""
           from pathlib import Path
+          import os,re,subprocess,socket
           BASE=Path(__file__).resolve().parent
-          R=BASE/"runtime"
-          VPN=R/"usr"/"sbin"/"openconnect"
-          def domain_ok(url):
-              u=urlsplit(url)
-              d=(u.hostname or '').lower()
-              return u.scheme=="https" and u.port in (None,443) and not (u.username or u.password) and any(d==s or d.endswith("."+s) for s in ("cisco.com","nus.edu.sg","microsoftonline.com","onbmc.com"))
-          def open_web(url):
-              if not domain_ok(url): return "unknown_destination"
+          def state(raw):
+              matches=re.findall(r'(?im)^\s*(?:>>\s*)?state\s*:\s*([a-z ]+)\s*$',raw)
+              if not matches:return 'unknown'
+              value=matches[-1].strip().lower()
+              if value in ('connected','disconnected','connecting','reconnecting','disconnecting'):return value
+              return 'unknown'
+          def run(command,env=None):
               try:
-                  from playwright.sync_api import sync_playwright
-                  with sync_playwright() as p:
-                      browser=p.firefox.launch(headless=True,timeout=15000)
-                      pg=browser.new_page(accept_downloads=False)
-                      response=pg.goto(url,wait_until="domcontentloaded",timeout=27500)
-                      try: pg.wait_for_load_state("networkidle",timeout=5500)
-                      except Exception: pass
-                      if not domain_ok(pg.url): return "other_destination"
-                      body=pg.locator("body").inner_text(timeout=3500)[:30000].lower()
-                      if pg.locator('input[type="password"]:visible').count(): status="password"
-                      elif pg.locator('input[type="email"]:visible,input[name="loginfmt"]:visible').count(): status="username"
-                      elif "microsoftonline.com" in (urlsplit(pg.url).hostname or ""): status="microsoft"
-                      elif re.search("sign in|log in|login|single sign.on",body): status="signin"
-                      elif re.search("access denied|access blocked|not authorized",body): status="denied"
-                      elif "secure client" in body or "anyconnect" in body: status="client"
-                      elif "cisco" in body: status="cisco"
-                      else: status="http"+str(response.status if response else 0)
-                      browser.close()
-                      return status
-              except Exception as e:
-                  s=str(e).lower()
-                  if "missing dependencies" in s or "libgtk" in s or "shared libraries" in s: return "dependencies"
-                  if "sandbox" in s: return "sandbox"
-                  if "timeout" in s: return "timeout"
-                  if "executable" in s: return "missing"
-                  return "unavailable"
-          def diagnose(host,group):
-              with tempfile.TemporaryDirectory(prefix=".stage-",dir=BASE) as temp:
-                  browser=Path(temp)/"show-page"
-                  out=Path(temp)/"page-class"
-                  browser.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec /usr/bin/env python3 -I "$CHECK_FILE" --page "$1"\n')
-                  browser.chmod(0o700)
-                  env={**os.environ,"HOME":temp,"CHECK_FILE":str(Path(__file__).resolve()),"PAGE_RESULT":str(out),
-                       "LD_LIBRARY_PATH":str(R/"usr/lib/x86_64-linux-gnu")+":"+str(R/"lib/x86_64-linux-gnu")}
-                  args=[str(VPN),"--protocol=anyconnect","--non-inter","--authgroup",group,"--external-browser",str(browser),"https://"+host+"/"]
-                  proc=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,env=env,start_new_session=True)
-                  try: logs=proc.communicate(timeout=62)[0]
-                  except subprocess.TimeoutExpired:
-                      os.killpg(proc.pid,signal.SIGTERM)
-                      try: logs=proc.communicate(timeout=4)[0]
-                      except subprocess.TimeoutExpired:
-                          os.killpg(proc.pid,signal.SIGKILL)
-                          logs=proc.communicate()[0]
-                  text=logs.decode("utf-8","replace").lower()
-                  checks=[
-                  ("tls",r"connected to https|ssl negotiation"),
-                  ("cert",r"certificate verify|certificate verification failed|untrusted"),
-                  ("redirect",r"redirect|location:|http/[\d.]+ 30[1278]"),
-                  ("group",r"select.*group|group:|authgroup|please select"),
-                  ("student",r"student"),
-                  ("user",r"username|user name:|user id:"),
-                  ("pass",r"password:|passcode:"),
-                  ("sso",r"saml|sso|webview|external browser|single sign"),
-                  ("form",r"auth form|authentication form|input required|non-interactive|missing form|non-inter"),
-                  ("xml",r"xml error|failed to parse|no .auth.|xml response|invalid xml|unexpected xml"),
-                  ("client",r"unsupported client|client not supported|not supported|unsupported authentication|client certificate"),
-                  ("denied",r"access denied|unauthorized|forbidden"),
-                  ("csd",r"hostscan|csd script|secure desktop"),
-                  ("dns",r"failed to resolve"),
-                  ("failed",r"failed to (?:complete|obtain)|login failed"),
-                  ("disconnected",r"connection closed|disconnected|connection reset|timed out|terminated"),
-                  ("http",r"unexpected http|inappropriate http|invalid http|bad http")]
-                  tags=[s for s,r in checks if re.search(r,text)]
-                  codes=re.findall(r'http/[\d.]+ ([1-5]\d\d)',text)
-                  value="none"
-                  if out.is_file():
-                      value=out.read_text().strip()
-                      if not re.fullmatch("[a-z0-9_]{1,25}",value):value="other"
-                  return str(proc.returncode),"_".join(tags)[:95] or "unknown","_".join(codes[-6:]) or "none",value
+                  p=subprocess.run(command,capture_output=True,text=True,timeout=12,stdin=subprocess.DEVNULL,env=env)
+                  return p.stdout+'\n'+p.stderr if p.returncode==0 else ''
+              except (OSError,ValueError,subprocess.TimeoutExpired):
+                  return ''
           def main():
               os.umask(0o077)
-              if len(sys.argv)==3 and sys.argv[1]=="--page":
-                  if "PAGE_RESULT" not in os.environ: return
-                  result=Path(os.environ["PAGE_RESULT"])
-                  if result.name!="page-class" or result.parent.parent.resolve()!=BASE or not result.parent.name.startswith(".stage-"): return
-                  result.write_text(open_web(sys.argv[2]))
-                  return
-              if len(sys.argv)!=1: return
-              host=(BASE/"gateway").read_text().strip()
-              if not re.fullmatch(r"[a-z0-9]{4}\.vpn\.sse\.cisco\.com",host):sys.exit(22)
-              chosen=[]
-              with sync_playwright() as p:
-                  b=p.firefox.launch(headless=True)
-                  status=go(b,"https://"+host+"/",chosen)
-                  b.close()
-              if not chosen or "_ms_" not in status:
-                  print("CHECK",status,"client_not_started")
-                  return
-              print("CHECK",status,*diagnose(host,chosen[0]))
-          from playwright.sync_api import sync_playwright
-          from pathlib import Path
-          from urllib.parse import urlsplit
-          import re
-          def place(pg):
-              u=urlsplit(pg.url)
-              if u.scheme!='https':return 'other'
-              d=u.hostname or ''
-              for end,tag in [('cisco.com','cisco'),('nus.edu.sg','nus'),('onbmc.com','ask'),('microsoftonline.com','ms')]:
-                  if d==end or d.endswith('.'+end):return tag
-              return 'other'
-          def screen(pg):
-              try: pg.wait_for_load_state("networkidle", timeout=9000)
-              except Exception:pass
-              loc=place(pg)
-              if loc not in ("ms","nus","cisco"):return "other_page"
-              body=pg.locator("body").inner_text(timeout=4500).lower()
-              controls=[]
-              for selector,key in [('input[type="email"]:visible,input[name=loginfmt]:visible','email'),('input[type="password"]:visible','password'),('input[type="text"]:visible','name')]:
-                  if pg.locator(selector).count():controls.append(key)
-              if "sign-in options" in body or "other ways to sign in" in body:controls.append("options")
-              if "authenticator" in body or "verification" in body:controls.append("verify")
-              if "pick an account" in body:controls.append("choose")
-              return "_".join([loc]+(controls or ["unknown"]))
-          def waitlogin(pg):
+              rt=BASE/'runtime'
+              env={**os.environ,'LC_ALL':'C','LD_LIBRARY_PATH':str(rt/'usr/lib/x86_64-linux-gnu')+':'+str(rt/'lib/x86_64-linux-gnu')}
+              output=run([rt/'usr/sbin/openconnect','--version'],env)
+              ver=re.search(r'(?i)OpenConnect version v?([0-9.]+)',output)
+              cli=next((p for p in (Path('/opt/cisco/secureclient/bin/vpn'),Path('/opt/cisco/anyconnect/bin/vpn')) if p.is_file() and os.access(p,os.X_OK)),None)
+              cisco=state(run([cli,'state'])) if cli else 'missing'
               try:
-                  pg.locator('input[type=password]:visible,input[type=email]:visible,input[type=text]:visible').first.wait_for(state="visible",timeout=14000)
-              except Exception:pass
-              return screen(pg)
-          def go(b,url,chosen,cisco=True):
-              pg=b.new_page(accept_downloads=False)
-              try:
-                  pg.goto(url,wait_until="domcontentloaded",timeout=35000)
-                  if not cisco:return waitlogin(pg)
-                  try:pg.locator('select:visible').first.wait_for(timeout=7000)
-                  except Exception:pass
-                  if place(pg)!='cisco':return waitlogin(pg)
-                  selectors=pg.locator('select:visible')
-                  if selectors.count()!=1:return "no_group_"+waitlogin(pg)
-                  group=selectors.first
-                  labels=group.locator('option').all_text_contents()
-                  choices=[re.sub(r'[^a-z0-9]', '',v.lower()) for v in labels]
-                  student=[i for i,v in enumerate(choices) if v in ["nusstudent","nusstudentvpn","nusstudents","nusstudentsvpn","nusvpnstudent","nusvpnstudents","nusstu","nusstuvpn","student","students","studentvpn","studentsvpn"]]
-                  detail="groups"+str(len(labels))+"_match"+str(len(student))
-                  if len(student)!=1:return detail
-                  i=student[0]
-                  label=labels[i].strip()
-                  if not re.fullmatch(r"[A-Za-z0-9 ._-]{2,56}",label):return "unexpected_label"
-                  chosen.append(label)
-                  if group.locator("option:checked").count()!=1 or group.locator("option:checked").inner_text().strip()!=labels[i].strip():
-                      group.select_option(index=i,timeout=6500)
-                      try:pg.wait_for_load_state('networkidle',timeout=7000)
-                      except Exception:pass
-                  if place(pg)=="cisco":
-                      entry=pg.get_by_role("button",name=re.compile(r"^\s*(Log\s*in|Log\s*on|Sign\s*in|Continue|Next|OK)\s*$",re.I))
-                      if entry.count()==1 and entry.is_visible() and not pg.locator('input[type=password]:visible').count():
-                          entry.click(timeout=8000)
-                          detail+="_selected"
-                      else:detail+="_buttons"+str(pg.get_by_role("button").count())
-                  return detail+"_"+waitlogin(pg)
-              except Exception as e:
-                  return "timeout" if "timeout" in str(e).lower() else "unavailable"
-              finally:pg.close()
-          if __name__=="__main__": main()
-          CODE
-          python3 -I student_check.py </dev/null
+                  online=bool(socket.getaddrinfo('vanda.nus.edu.sg',22,type=socket.SOCK_STREAM))
+              except OSError:online=False
+              print('CHECK','openconnect_'+(ver.group(1) if ver else 'unknown'),'cisco_'+cisco,'dns_'+('ok' if online else 'unresolved'))
+          if __name__=='__main__':main()
+          STATUS_CHECK
+          test "$(stat -c %a gateway)" = 600 || exit 52
+          test "$(stat -c %a student_check.py)" = 600 || exit 53
+          test "$(stat -c %a relay_status.py)" = 600 || exit 54
+          test -x runtime/usr/sbin/openconnect || exit 55
+          test ! -L gateway || exit 56
+          python3 -I relay_status.py </dev/null
           READ_ONLY
           rc=0
-          timeout 195s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 80s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
@@ -240,7 +108,7 @@ jobs:
           C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
           -----END PUBLIC KEY-----
           PUB
-          grep -E '^CHECK [a-zA-Z0-9_ -]{3,240}$' "$work/out" > "$work/report"
+          grep -E '^CHECK [a-zA-Z0-9_. -]{3,160}$' "$work/out" > "$work/report"
           test "$(wc -l <"$work/report")" -eq 1
           openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
           echo "Compatibility report $(base64 -w0 "$work/sealed")"
