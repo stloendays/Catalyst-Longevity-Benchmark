@@ -1,4 +1,4 @@
-name: Verify Ubuntu package and check institutional download availability
+name: Confirm package checksum including a previously staged copy
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797678960 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797678994 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -52,15 +52,15 @@ jobs:
           state=notfound
           if apt-cache policy openconnect | grep -qE 'noble(-updates|-security)?/universe amd64'; then
             state=download_failed
-            if timeout 70s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o APT::Get::AllowUnauthenticated=false download openconnect:amd64 >log 2>&1; then
+            if timeout 70s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o APT::Get::AllowUnauthenticated=false download openconnect:amd64 </dev/null >log 2>&1; then
               state=badfile
               f=$(find . -maxdepth 1 -type f -name 'openconnect_*_amd64.deb' -print -quit)
               if [ -n "$f" ] && [ "$(dpkg-deb -f "$f" Package)" = openconnect ] && [ "$(dpkg-deb -f "$f" Architecture)" = amd64 ]; then
                 v=$(dpkg-deb -f "$f" Version)
                 sum=$(sha256sum "$f" | cut -d' ' -f1)
                 if apt-cache show "openconnect=$v" | grep -qFx "SHA256: $sum"; then
-                  mv -n "$f" "$d/"
-                  if test "$sum" = "$(sha256sum "$d/$f" | cut -d' ' -f1)"; then state="ready_$v"; fi
+                  if [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ]; then cp -n -- "$f" "$d/$f" || state=copy_error; fi
+                  if [ -f "$d/$f" ] && [ ! -L "$d/$f" ] && test "$sum" = "$(sha256sum "$d/$f" | cut -d' ' -f1)"; then state="ready_$v"; else state=conflict; fi
                 fi
               fi
             elif grep -Eqi 'timed out|failed to fetch|unable to connect' log; then state=network; fi
