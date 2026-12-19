@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797680708 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797680826 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -58,11 +58,21 @@ jobs:
           def test(pg):
               global stage
               stage='portal'
+              seen=[]
+              def record(req):
+                  if req.is_navigation_request() and req.frame==pg.main_frame:
+                      domainname=urlsplit(req.url).hostname or ''
+                      if re.fullmatch(r'[a-z0-9.-]{3,65}',domainname) and domainname not in seen:seen.append(domainname)
+              pg.on('request',record)
               pg.goto("https://nusit-dwp.onbmc.com/dwp/app/#/knowledge/KBA00027608/rkm",wait_until="commit",timeout=40000)
               email=pg.locator('input[name="loginfmt"]:visible')
               stage='redirect'
-              try:email.wait_for(timeout=78000)
+              try:email.wait_for(timeout=39000)
               except Exception:
+                  if domain(pg)=='ask':
+                      pg.reload(wait_until='commit',timeout=30000)
+                      try:email.wait_for(timeout=34000)
+                      except Exception:pass
                   if domain(pg)!='ms':return 'timeout_'+domain(pg)
                   email=pg.locator('input[type=email]:visible')
                   if email.count()!=1:return 'ms_no_email'
@@ -78,11 +88,11 @@ jobs:
               except Exception:pass
               try:pg.wait_for_load_state("networkidle",timeout=6500)
               except Exception:pass
-              pg.wait_for_timeout(1800)
+              pg.wait_for_timeout(5500)
               d=domain(pg)
               if d=='other':
                   name=urlsplit(pg.url).hostname or ''
-                  if not re.fullmatch(r'[A-Za-z0-9.-]{3,65}',name):return 'other_unverified'
+                  if not re.fullmatch(r'[A-Za-z0-9.-]{3,65}',name):return 'other_unverified_'+'_'.join(seen[-3:]).replace('.','_')
                   d='idp_'+name.replace('.','_')
               body=pg.locator('body').inner_text(timeout=6000).lower()
               if d in ('ms','nus') and 'approve' not in body:
@@ -98,6 +108,8 @@ jobs:
                   if phrase in body:flags.append(tag)
               for phrase,tag in [('sign-in','signin'),('log in','login'),('duo','duo'),('verify','verify'),('redirect','redirect'),('saml','saml'),('access denied','denied'),('security key','key'),('notification','notification')]:
                   if phrase in body:flags.append(tag)
+              if d.startswith('idp_') and len(flags)<3:
+                  flags.append('empty' if not body else 'has_text')
               return '_'.join(flags)[:185]
           with sync_playwright() as p:
               b=p.firefox.launch(headless=True)
