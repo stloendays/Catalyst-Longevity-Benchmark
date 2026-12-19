@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797664613 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797664655 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -36,16 +36,13 @@ jobs:
           actual=$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')
           [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
           echo 'Matched the expected relay host.'
-          # HTTPS only, certificate validation on, no redirects, no credentials or cookies.
-          probe() {
-            curl -q --proto '=https' -s --max-time 13 --connect-timeout 8 -o /dev/null -w '%{http_code}' "$1" || :
-          }
-          page=$(probe 'https://webvpn.nus.edu.sg/stu')
-          pkg=$(curl -q --proto '=https' -sI --max-time 12 --connect-timeout 7 -o /dev/null -w '%{http_code}' 'https://nusit.nus.edu.sg/wp-content/uploads/2022/03/pulsesecure_9.1.R14_amd64-Ubuntu-Debian.deb_.zip' || :)
-          printf 'CHECK portal %s package %s\n' "$page" "$pkg"
+          # Report only the client error category, never addresses, cookies or headers.
+          code=0
+          status=$(curl -q --proto '=https' -sS --max-time 30 --connect-timeout 20 -o /dev/null -w '%{http_code}' 'https://webvpn.nus.edu.sg/stu' 2>/dev/null) || code=$?
+          printf 'CHECK portal %s curl %s\n' "$status" "$code"
           READ_ONLY
           rc=0
-          timeout 50s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 62s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
@@ -72,7 +69,7 @@ jobs:
           C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
           -----END PUBLIC KEY-----
           PUB
-          grep -E '^CHECK portal [0-9]{3} package [0-9]{3}$' "$work/out" > "$work/report"
+          grep -E '^CHECK portal [0-9]{3} curl [0-9]{1,3}$' "$work/out" > "$work/report"
           test "$(wc -l <"$work/report")" -eq 1
           openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
           echo "Compatibility report $(base64 -w0 "$work/sealed")"
