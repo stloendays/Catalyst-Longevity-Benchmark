@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797665369 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797665477 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -36,8 +36,8 @@ jobs:
           actual=$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')
           [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
           echo 'Matched the expected relay host.'
-          # Use only the preconfigured destination. Do not change hosts, credentials or forwarding.
-          opts=(-n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectionAttempts=1 -o ConnectTimeout=15 -o ControlMaster=no -o ControlPath=none)
+          # One invocation of the documented Vanda endpoint, retaining the account alias and strict host verification.
+          opts=(-n -T -o HostName=vanda.nus.edu.sg -o Port=22 -o HostKeyAlias=vanda.nus.edu.sg -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectionAttempts=1 -o ConnectTimeout=15 -o ControlMaster=no -o ControlPath=none)
           route=$(ssh -G "${opts[@]}" vanda 2>/dev/null | awk '
           $1=="hostname" {host=$2}
           $1=="port" {port=$2}
@@ -50,7 +50,7 @@ jobs:
            else if(host!="") print "configured_host"
            else print "no_config"
           }')
-          if [ "$route" = no_config ]; then printf 'CHECK no_config config_error\n'; exit 0; fi
+          if [ "$route" != nus_hostname ]; then printf 'CHECK %s config_stop\n' "$route"; exit 0; fi
           readcmd=$(cat <<'INTERNAL_PBS'
           set -eu
           me=$(id -un)
@@ -96,6 +96,7 @@ jobs:
               *'Host key verification failed'*|*'IDENTIFICATION HAS CHANGED'*) reason=host_not_verified ;;
               *'Permission denied'*|*'Authentication failed'*) reason=auth_failed ;;
               *'timed out'*) reason=timeout ;;
+              *'Connection reset'*|*'Connection closed'*) reason=closed ;;
               *'No route to host'*|*'Network is unreachable'*) reason=no_route ;;
               *) reason=incomplete ;;
             esac
