@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797680554 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797680635 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -41,15 +41,7 @@ jobs:
           test -O "$base" && test ! -L "$base" && test "$(stat -c %a "$base")" = 700 || exit 44
           cd "$base"
           test -f gateway && test -f check_vpn.py || exit 51
-          dir=/tmp/endpoint-check.NaYsFsJPqGf6
-          test -O "$dir" && test ! -L "$dir" && test -O "$dir/temp.pem" && test ! -L "$dir/temp.pem" || exit 40
-          trap 'rm -f -- "$dir/temp.pem"; rmdir -- "$dir"' EXIT
-          host=$(printf '%s' 'LcX7edYR4JkN8bjSP711zffjgd9Oq4TSz/0i4evrhVrqfSWruzdr+2R/S8u7e6E9YKR8lfG8dv/XNf+13w9nOEAmoexTje9EQsqXgI1cyUo6mQYWKQ8XH/WrB+yD4jet6cztUQHvfkTIRiU37HpfXg77Vxuch9xhcRM/NlJfjEgu/9tZRQxm3vrT7sfA5GoN+ChbJAyJPLsetmaZGBMgsBzmEWnLSQOwEkoHuyN7RIDXdt+RoXozjiPxSZWspxRu/pFj0frlt6cJLtvPclsjye8CiNG5WnSWpRSwEWcvENYUG8XsrUYzHUPQcfUqPhHUyEJoWMwZoXcXr/SgsLWYQw==' | base64 -d | openssl pkeyutl -decrypt -inkey "$dir/temp.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256)
-          [[ "$host" =~ ^[a-zA-Z0-9._-]+@u\.nus\.edu$ ]] || exit 43
-          set -C
-          printf '%s\n' "$host" >student-email
-          unset host
-          rm -f -- "$dir/temp.pem"
+          test "$(stat -c %a student-email)" = 600 || exit 52
           python3 -I - <<'PY'
           from playwright.sync_api import sync_playwright
           import re, pathlib, time, os
@@ -65,14 +57,24 @@ jobs:
               if d=="nusit-dwp.onbmc.com":return "ask"
               return 'other'
           def test(pg):
+              global stage
+              stage='portal'
               pg.goto("https://nusit-dwp.onbmc.com/dwp/app/#/knowledge/KBA00027608/rkm",wait_until="commit",timeout=40000)
               email=pg.locator('input[name="loginfmt"]:visible')
-              email.wait_for(timeout=44000)
+              stage='redirect'
+              try:email.wait_for(timeout=78000)
+              except Exception:
+                  if domain(pg)!='ms':return 'timeout_'+domain(pg)
+                  email=pg.locator('input[type=email]:visible')
+                  if email.count()!=1:return 'ms_no_email'
+              stage='input'
               if domain(pg)!='ms':return "unexpected_origin"
               email.fill(account)
               btn=pg.get_by_role("button",name=re.compile(r"^Next$",re.I))
               if domain(pg)!='ms' or btn.count()!=1:return "no_next"
-              btn.click(timeout=8000)
+              stage='next'
+              btn.click(timeout=10000)
+              stage='result'
               try:email.wait_for(state="hidden",timeout=9000)
               except Exception:pass
               try:pg.wait_for_load_state("networkidle",timeout=6500)
@@ -81,6 +83,12 @@ jobs:
               d=domain(pg)
               if d=='other':return 'different_provider'
               body=pg.locator('body').inner_text(timeout=6000).lower()
+              if d in ('ms','nus') and 'approve' not in body:
+                  alt=pg.get_by_text(re.compile(r'^(Sign in another way|Other ways to sign in|Sign-in options|Use a different verification option)$',re.I))
+                  if alt.count()==1 and alt.is_visible():
+                      alt.click(timeout=7000)
+                      pg.wait_for_timeout(1600)
+                      body+=' '+pg.locator('body').inner_text(timeout=6000).lower()
               flags=[d]
               if pg.locator('input[type="password"]:visible').count(): flags.append('pwfield')
               if pg.locator('input[name="loginfmt"]:visible').count(): flags.append('emailfield')
@@ -90,7 +98,7 @@ jobs:
           with sync_playwright() as p:
               b=p.firefox.launch(headless=True)
               try: outcome=test(b.new_page(accept_downloads=False))
-              except Exception as e: outcome="timeout" if "timeout" in str(e).lower() else "browser_error"
+              except Exception as e: outcome="timeout_"+stage if "timeout" in str(e).lower() else "browser_error"
               finally:b.close()
               print('CHECK',outcome)
           PY
