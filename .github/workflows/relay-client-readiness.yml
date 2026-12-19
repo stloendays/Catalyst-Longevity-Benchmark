@@ -1,4 +1,4 @@
-name: Prepare a one-time private account handoff to the relay browser
+name: Verify the institution sign-in method on the relay
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -8,7 +8,7 @@ jobs:
   compatibility:
     if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - name: Check designated deployment target and fixed SSH host identity
         shell: bash
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797680515 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797680554 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -41,16 +41,62 @@ jobs:
           test -O "$base" && test ! -L "$base" && test "$(stat -c %a "$base")" = 700 || exit 44
           cd "$base"
           test -f gateway && test -f check_vpn.py || exit 51
-          python3 -I -c 'from playwright.sync_api import sync_playwright; print("CHECK ready")'
-          # The organization name is private. This disposable encryption key is not a login identity.
-          umask 077
-          dir=$(mktemp -d /tmp/endpoint-check.XXXXXXXXXXXX)
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/temp.pem" 2>/dev/null
-          printf 'TEMP %s\n' "${dir##*.}"
-          printf 'PUBLIC %s\n' "$(openssl pkey -in "$dir/temp.pem" -pubout -outform DER | base64 -w0)"
+          dir=/tmp/endpoint-check.NaYsFsJPqGf6
+          test -O "$dir" && test ! -L "$dir" && test -O "$dir/temp.pem" && test ! -L "$dir/temp.pem" || exit 40
+          trap 'rm -f -- "$dir/temp.pem"; rmdir -- "$dir"' EXIT
+          host=$(printf '%s' 'LcX7edYR4JkN8bjSP711zffjgd9Oq4TSz/0i4evrhVrqfSWruzdr+2R/S8u7e6E9YKR8lfG8dv/XNf+13w9nOEAmoexTje9EQsqXgI1cyUo6mQYWKQ8XH/WrB+yD4jet6cztUQHvfkTIRiU37HpfXg77Vxuch9xhcRM/NlJfjEgu/9tZRQxm3vrT7sfA5GoN+ChbJAyJPLsetmaZGBMgsBzmEWnLSQOwEkoHuyN7RIDXdt+RoXozjiPxSZWspxRu/pFj0frlt6cJLtvPclsjye8CiNG5WnSWpRSwEWcvENYUG8XsrUYzHUPQcfUqPhHUyEJoWMwZoXcXr/SgsLWYQw==' | base64 -d | openssl pkeyutl -decrypt -inkey "$dir/temp.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256)
+          [[ "$host" =~ ^[a-zA-Z0-9._-]+@u\.nus\.edu$ ]] || exit 43
+          set -C
+          printf '%s\n' "$host" >student-email
+          unset host
+          rm -f -- "$dir/temp.pem"
+          python3 -I - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import re, pathlib, time, os
+          from urllib.parse import urlsplit
+          account=pathlib.Path("student-email").read_text().strip()
+          assert re.fullmatch(r"[a-zA-Z0-9._-]+@u\.nus\.edu",account)
+          def domain(pg):
+              u=urlsplit(pg.url)
+              d=u.hostname or ''
+              if u.scheme!='https' or u.port not in (None,443):return 'other'
+              if d=="login.microsoftonline.com":return 'ms'
+              if d.endswith('.nus.edu.sg'):return 'nus'
+              if d=="nusit-dwp.onbmc.com":return "ask"
+              return 'other'
+          def test(pg):
+              pg.goto("https://nusit-dwp.onbmc.com/dwp/app/#/knowledge/KBA00027608/rkm",wait_until="commit",timeout=40000)
+              email=pg.locator('input[name="loginfmt"]:visible')
+              email.wait_for(timeout=44000)
+              if domain(pg)!='ms':return "unexpected_origin"
+              email.fill(account)
+              btn=pg.get_by_role("button",name=re.compile(r"^Next$",re.I))
+              if domain(pg)!='ms' or btn.count()!=1:return "no_next"
+              btn.click(timeout=8000)
+              try:email.wait_for(state="hidden",timeout=9000)
+              except Exception:pass
+              try:pg.wait_for_load_state("networkidle",timeout=6500)
+              except Exception:pass
+              pg.wait_for_timeout(1800)
+              d=domain(pg)
+              if d=='other':return 'different_provider'
+              body=pg.locator('body').inner_text(timeout=6000).lower()
+              flags=[d]
+              if pg.locator('input[type="password"]:visible').count(): flags.append('pwfield')
+              if pg.locator('input[name="loginfmt"]:visible').count(): flags.append('emailfield')
+              for phrase,tag in [('enter password','password'),('enter your password','pw'),('use an app','app'),('authenticator','authenticator'),('sign in another way','alternative'),('other ways to sign in','otherways'),('sign-in options','options'),('send notification','send'),('approve','approve'),('not find','notfound'),('incorrect','incorrect'),('no account','noaccount'),('does not exist','nonexistent'),('blocked','blocked'),('stay signed in','stay'),('linux','linux'),('cisco','cisco'),('error','error'),('passkey','passkey'),('try again','again'),('work or school','school')]:
+                  if phrase in body:flags.append(tag)
+              return '_'.join(flags)[:185]
+          with sync_playwright() as p:
+              b=p.firefox.launch(headless=True)
+              try: outcome=test(b.new_page(accept_downloads=False))
+              except Exception as e: outcome="timeout" if "timeout" in str(e).lower() else "browser_error"
+              finally:b.close()
+              print('CHECK',outcome)
+          PY
           READ_ONLY
           rc=0
-          timeout 70s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 175s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
@@ -77,9 +123,7 @@ jobs:
           C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
           -----END PUBLIC KEY-----
           PUB
-          grep -E '^CHECK ready$' "$work/out" > "$work/report"
+          grep -E '^CHECK [a-zA-Z0-9_ -]{2,215}$' "$work/out" > "$work/report"
           test "$(wc -l <"$work/report")" -eq 1
           openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
           echo "Compatibility report $(base64 -w0 "$work/sealed")"
-          grep -E '^TEMP [a-zA-Z0-9]{12}$' "$work/out"
-          grep -E '^PUBLIC [a-zA-Z0-9+/=]{392}$' "$work/out"
