@@ -1,4 +1,4 @@
-name: Confirm package checksum including a previously staged copy
+name: Check the download on a headless server
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797678994 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797679023 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -77,7 +77,7 @@ jobs:
           role=user
           if [ "$(id -u)" = 0 ]; then role=root; fi
           gui=no
-          if [ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ]; then gui=yes; fi
+          if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then gui=yes; fi
           space=low
           if [ "$(df -Pm "$d" | awk 'END {print $4}')" -gt 1200 ]; then space=ok; fi
           tun=no
