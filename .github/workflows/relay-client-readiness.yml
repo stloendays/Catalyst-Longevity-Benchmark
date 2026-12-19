@@ -1,4 +1,4 @@
-name: Check the download on a headless server
+name: Check packaged client and server browser without submitting credentials
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -8,7 +8,7 @@ jobs:
   compatibility:
     if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - name: Check designated deployment target and fixed SSH host identity
         shell: bash
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797679023 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797679113 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -36,71 +36,111 @@ jobs:
           actual=$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')
           [ "$actual" = 'SHA256:x0Z6uaAyTfMhTdWer9tCAX13BHjphvWGQbbEGUbBTuk' ] || { echo 'Host could not be verified. Stopping.'; exit 42; }
           echo 'Matched the expected relay host.'
+          dir=/tmp/endpoint-check.VSrtnWIUouEf
+          test -O "$dir" && test ! -L "$dir" && test -O "$dir/temp.pem" && test ! -L "$dir/temp.pem" || exit 40
+          trap 'rm -f -- "$dir/temp.pem"; rmdir -- "$dir"' EXIT
+          host=$(printf '%s' 'sfScGeyTGT5NQ6LuoE+2n/KzC4lqKmh+mva6HShFj5+ww19VsbMDvv8vaJM9uge/hHiDs7OlCFXDvLEM12wkqV8yE/WpKWnSNlMngphEGuWi6t8dMWU/7PSqB4Rlt15cw/UmbWHKFt7okmLpWhi7k/OMPsHRe/T055bviq8aFEeUXnocZMEUP7H9DMZ1raZXx3+LZrYBG0Kd85WcvzZkK0Y1165xkSiICAjoJZOhNwF4OJVMnPqxgkwwTtYUhPktvQcM5/bRXD6v0Ag8SpZmZjqmyM38/2HjD/oeiIyCmiKBY1l2U4KDqsECgwHoiUSuP690oXaPSBq1IwJltrFKtA==' | base64 -d | openssl pkeyutl -decrypt -inkey "$dir/temp.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256)
+          [[ "$host" =~ ^[a-z0-9]{4}\.vpn\.sse\.cisco\.com$ ]] || exit 43
+          
           umask 077
-          trap 'exit $((90 + LINENO))' ERR
+          ulimit -c 0
+          scratch=$(mktemp -d "$HOME/.local/share/vpn-client-downloads/.session.XXXXXXXX")
+          trap 'rm -f -- "$dir/temp.pem"; rmdir -- "$dir"; rm -rf -- "$scratch"' EXIT
+          trap 'exit $((90 + LINENO % 100))' ERR
+          
           export LC_ALL=C DEBIAN_FRONTEND=noninteractive
-          test "$(dpkg --print-architecture)" = amd64
-          d="$HOME/.local/share/vpn-client-downloads"
-          mkdir -m 700 -p "$d"
-          test -O "$d"
-          test ! -L "$d"
-          if test "$(stat -c %a "$d")" != 700; then d=$(mktemp -d "$HOME/vpn-downloads.XXXXXXXX"); fi
-          cd "$d"
-          tmp=$(mktemp -d "$d/.fetch.XXXXXXXX")
-          trap 'rm -rf -- "$tmp"' EXIT
-          cd "$tmp"
-          state=notfound
-          if apt-cache policy openconnect | grep -qE 'noble(-updates|-security)?/universe amd64'; then
-            state=download_failed
-            if timeout 70s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o APT::Get::AllowUnauthenticated=false download openconnect:amd64 </dev/null >log 2>&1; then
-              state=badfile
-              f=$(find . -maxdepth 1 -type f -name 'openconnect_*_amd64.deb' -print -quit)
-              if [ -n "$f" ] && [ "$(dpkg-deb -f "$f" Package)" = openconnect ] && [ "$(dpkg-deb -f "$f" Architecture)" = amd64 ]; then
-                v=$(dpkg-deb -f "$f" Version)
-                sum=$(sha256sum "$f" | cut -d' ' -f1)
-                if apt-cache show "openconnect=$v" | grep -qFx "SHA256: $sum"; then
-                  if [ ! -e "$d/$f" ] && [ ! -L "$d/$f" ]; then cp -n -- "$f" "$d/$f" || state=copy_error; fi
-                  if [ -f "$d/$f" ] && [ ! -L "$d/$f" ] && test "$sum" = "$(sha256sum "$d/$f" | cut -d' ' -f1)"; then state="ready_$v"; else state=conflict; fi
-                fi
-              fi
-            elif grep -Eqi 'timed out|failed to fetch|unable to connect' log; then state=network; fi
+          base="$HOME/.local/share/vpn-client-downloads"
+          test -O "$base" && test ! -L "$base" && test "$(stat -c %a "$base")" = 700 || exit 44
+          cd "$base"
+          prepare_client() {
+            local p pkg ver f sum
+            mkdir -m 700 "$scratch/pkg" "$scratch/runtime"
+            cd "$scratch/pkg" || return 2
+            apt-get --simulate --no-install-recommends -o Debug::NoLocking=1 install openconnect:amd64 </dev/null >plan 2>&1 || return 3
+            if grep -q '^Remv ' plan; then return 4; fi
+            awk '/^Inst /{print $2}' plan | sort -u >list
+            if [ ! -s list ]; then printf '%s\n' openconnect >list; fi
+            [ "$(wc -l <list)" -lt 55 ] || return 5
+            if grep -Ev '^[a-z0-9][a-z0-9.+-]*(:amd64)?$' list | grep -q .; then return 6; fi
+            mapfile -t names <list
+            timeout 95s apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=18 -o Acquire::https::Timeout=18 -o APT::Get::AllowUnauthenticated=false download "${names[@]}" </dev/null >fetch 2>&1 || return 7
+            for f in ./*.deb; do
+              [ -f "$f" ] || return 8
+              pkg=$(dpkg-deb -f "$f" Package) || return 9
+              ver=$(dpkg-deb -f "$f" Version) || return 10
+              sum=$(sha256sum "$f" | cut -d' ' -f1)
+              apt-cache show "$pkg=$ver" | grep -Fxq "SHA256: $sum" || return 11
+              dpkg-deb -x "$f" "$scratch/runtime" || return 12
+            done
+            runtime="$scratch/runtime"
+            LD_LIBRARY_PATH="$runtime/usr/lib/x86_64-linux-gnu:$runtime/lib/x86_64-linux-gnu" "$runtime/usr/sbin/openconnect" --version </dev/null >version 2>&1 || return 13
+            grep -q 'anyconnect' version || return 14
+            cd "$base" || return 15
+            [ ! -e "$base/runtime" ] && [ ! -L "$base/runtime" ] || return 16
+            mv -T "$runtime" "$base/runtime" || return 17
+          }
+          dl=0
+          prepare_client || dl=$?
+          cd "$base"
+          test -x "$base/runtime/usr/sbin/openconnect" && dl=ready || :
+          function view_portal() {
+            local url="$1" browser="$2" dir="$3" rc=0 result=other
+            mkdir -m 700 "$dir"
+            (ulimit -c 0; timeout -k 4 35 "$browser" --headless --disable-background-networking --disable-sync --no-first-run --no-default-browser-check --user-data-dir="$dir/profile" --virtual-time-budget=10000 --dump-dom "$url" </dev/null >"$dir/html" 2>"$dir/error") || rc=$?
+            if grep -Eqi 'no usable sandbox|failed to move to new namespace|Check failed.*sandbox|sandbox.*denied' "$dir/error"; then result=sandbox
+            elif grep -qi 'error while loading shared libraries' "$dir/error"; then result=libs
+            elif [ "$rc" != 0 ]; then result="browser_$rc"
+            elif grep -q 'ERR_NAME_NOT_RESOLVED' "$dir/html"; then result=dns
+            elif grep -q 'ERR_CERT_' "$dir/html"; then result=cert
+            elif grep -Eq 'chrome-error://|net::ERR_' "$dir/html"; then result=network
+            elif grep -Eqi 'name="loginfmt"|name="SAMLRequest"|Sign in to your account|login.microsoftonline.com|name="passwd"|type="password"|Sign in with your organizational account|>Single Sign.On<' "$dir/html"; then result=signin
+            elif grep -Eqi 'cisco-secure-client-linux64-.*predeploy' "$dir/html"; then result=linux_package
+            elif grep -Eqi 'secure access|secure client|cisco systems' "$dir/html"; then result=cisco
+            elif grep -Eqi 'digital workplace|business workflows|>A.S.K.|>BMC' "$dir/html"; then result=portal
+            elif grep -Eqi 'Access denied|Access blocked|not authorized' "$dir/html"; then result=blocked
+            fi
+            printf '%s' "$result"
+          }
+          browser=$(compgen -G "$HOME/.cache/ms-playwright/chromium-*/chrome-linux*/chrome" | sort -V | tail -1)
+          portal=unavailable
+          gw=unavailable
+          if [ -n "$browser" ] && [ -x "$browser" ]; then
+            portal=$(view_portal 'https://nusit-dwp.onbmc.com/dwp/app/' "$browser" "$scratch/ask")
+            case $portal in
+              sandbox|libs|browser_*) gw=skipped ;;
+              *) gw=$(view_portal "https://$host/" "$browser" "$scratch/gateway") ;;
+            esac
           fi
-          web=none
-          for a in chromium google-chrome chromium-browser firefox; do
-            if command -v "$a" >/dev/null; then web=$a; break; fi
-          done
-          if [ "$web" = none ] && compgen -G "$HOME/.cache/ms-playwright/chromium-*/chrome-linux*/chrome" >/dev/null; then web=playwright; fi
-          cache=no
-          for top in "$HOME" "$HOME/Downloads" "$d" /tmp; do
-            if compgen -G "$top/cisco-secure-client-linux64-*-predeploy*-k9.tgz" >/dev/null || compgen -G "$top/cisco-secure-client-vpn_*amd64.deb" >/dev/null; then cache=yes; fi
-          done
-          role=user
-          if [ "$(id -u)" = 0 ]; then role=root; fi
-          gui=no
-          if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then gui=yes; fi
-          space=low
-          if [ "$(df -Pm "$d" | awk 'END {print $4}')" -gt 1200 ]; then space=ok; fi
-          tun=no
-          if [ -c /dev/net/tun ]; then tun=yes; fi
-          code=0
-          response=$(curl -q --proto '=https' --proto-redir '=https' -LsS --max-redirs 4 --connect-timeout 12 --max-time 35 -o html -w '%{http_code}' 'https://ntouch.nus.edu.sg/dwp/app/#/knowledge/KBA00027608/rkm' 2>/dev/null) || code=$?
-          page=unknown
-          if test -f html; then
-            if grep -Eqi 'cisco-secure-client-linux|predeploy-deb-k9' html; then page=linux
-            elif grep -Eqi 'login.microsoftonline|sign in to your account|samlrequest|single sign.on|loginform' html; then page=sso
-            elif grep -Eqi '<script' html; then page=script; fi
+          http=0
+          meta=$(curl -q --proto '=https' --proto-redir '=https' -LsS --max-redirs 5 --connect-timeout 12 --max-time 25 -o "$scratch/askurl" -w '%{http_code}' 'https://nusit-dwp.onbmc.com/dwp/app/' 2>/dev/null) || http=$?
+          if [ -s "$scratch/askurl" ] && grep -Eqi 'login.microsoftonline|SAMLRequest|name="passwd"|Sign in to your account' "$scratch/askurl"; then meta="${meta}_sso"; fi
+          vpn=skipped
+          if [ "$dl" = ready ]; then
+            rt="$base/runtime"
+            # Start the regular client with no user input. Keep only the initial prompt category. Stop before sign-in.
+            vpn=$(timeout -k 2 35 env HOME="$scratch" LD_LIBRARY_PATH="$rt/usr/lib/x86_64-linux-gnu:$rt/lib/x86_64-linux-gnu" "$rt/usr/sbin/openconnect" --protocol=anyconnect --non-inter "https://$host/" </dev/null 2>&1 | awk '
+              BEGIN { t="other" }
+              /Connected to HTTPS|SSL negotiation/{ t="https" }
+              /GROUP:|Please select|authgroup/{ t="group" }
+              /Username:|Username required|user name:/{ t="username" }
+              /Password:/{ t="password" }
+              /[Ss][Aa][Mm][Ll]|[Ee]xternal [Bb]rowser|[Ww]eb[Vv]iew|SSO|[Bb]rowser authentication/{ t="sso" }
+              /[Cc]ertificate verification failed|[Cc]ertificate.*not trusted/{ t="cert" }
+              /[Cc]onnection refused/{ t="refused" }
+              /[Rr]esponse: HTTP.* (40[0134]|50[0234])/{ t="rejected" }
+              /[Ff]ailed to resolve/{ t="dns" }
+              /[Cc]lient certificate required/{ t="client_cert" }
+              /[Hh]ost[Ss]can|CSD script/{ t="posture" }
+              END {print t}
+            ')
           fi
-          cd "$d"
-          printf 'CHECK %s %s %s %s %s %s %s %s %s %s\n' "$state" "$web" "$cache" "$role" "$gui" "$space" "$tun" "$response" "$code" "$page"
-          # The organization name is private. This disposable encryption key is not a login identity.
-          umask 077
-          dir=$(mktemp -d /tmp/endpoint-check.XXXXXXXXXXXX)
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/temp.pem" 2>/dev/null
-          printf 'TEMP %s\n' "${dir##*.}"
-          printf 'PUBLIC %s\n' "$(openssl pkey -in "$dir/temp.pem" -pubout -outform DER | base64 -w0)"
+          gone=no
+          rm -f -- "$dir/temp.pem"
+          if [ ! -e "$dir/temp.pem" ]; then gone=yes; fi
+          printf 'CHECK %s %s %s %s %s %s %s\n' "$dl" "$vpn" "$portal" "$gw" "$meta" "$http" "$gone"
           READ_ONLY
           rc=0
-          timeout 140s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 280s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
@@ -131,5 +171,3 @@ jobs:
           test "$(wc -l <"$work/report")" -eq 1
           openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
           echo "Compatibility report $(base64 -w0 "$work/sealed")"
-          grep -E '^TEMP [a-zA-Z0-9]{12}$' "$work/out"
-          grep -E '^PUBLIC [a-zA-Z0-9+/=]{392}$' "$work/out"
