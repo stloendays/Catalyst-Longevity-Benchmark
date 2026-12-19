@@ -1,4 +1,4 @@
-name: Check the institutional software portal and available login helper on the relay
+name: Verify available sign-in choices in the relay browser without authorizing a session
 on:
   push:
     branches: [ops/relay-client-readiness]
@@ -8,7 +8,7 @@ jobs:
   compatibility:
     if: github.repository == 'stloendays/Catalyst-Longevity-Benchmark' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
       - name: Check designated deployment target and fixed SSH host identity
         shell: bash
@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797679958 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797680019 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -58,6 +58,22 @@ jobs:
                   except Exception:pass
                   where=urlsplit(pg.url).hostname or ''
                   domain=next((k for k,v in [('ms','microsoftonline.com'),('ask','onbmc.com'),('nus','nus.edu.sg')] if where==v or where.endswith('.'+v)),'other')
+                  if where=='login.microsoftonline.com':
+                      options=pg.get_by_text(re.compile(r'^Sign-in options('body').inner_text(timeout=4000).lower()
+                  result=[domain]
+                  for selector,name in [('input[type=email]:visible','email'),('input[type=text]:visible','text'),('input[type=password]:visible','password'),('a[href*="predeploy"]:visible','download'),('input[name=loginfmt]:visible','microsoft')]:
+                      if pg.locator(selector).count():result.append(name)
+                  for word in ['passkey','security key','face','github','authenticator','sign-in options','email','phone','passwordless','pick an account','sign in another way','sign in to an organization']:
+                      if word in txt:result.append(word.replace(' ','_'))
+                  return '_'.join(result)
+              except Exception as e:return "timeout" if "timeout" in str(e).lower() else "unavailable"
+              finally:b.close()
+          with sync_playwright() as p: print('CHECK',int(cli),int(scripts),int(addon),check(p))
+          PY,re.I))
+                      if options.count()==1 and options.is_visible():
+                          options.click(timeout=6000)
+                          try:pg.get_by_text(re.compile('security key|passkey|sign in with|authenticator|face|fingerprint',re.I)).first.wait_for(timeout=6500)
+                          except Exception:pass
                   txt=pg.locator('body').inner_text(timeout=4000).lower()
                   result=[domain]
                   for selector,name in [('input[type=email]:visible','email'),('input[type=text]:visible','text'),('input[type=password]:visible','password'),('a[href*="predeploy"]:visible','download'),('input[name=loginfmt]:visible','microsoft')]:
@@ -71,7 +87,7 @@ jobs:
           PY
           READ_ONLY
           rc=0
-          timeout 135s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
+          timeout 120s ssh -F /dev/null -T -o HostKeyAlias=verified-relay -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$work/hosts" -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes \
             -o IdentitiesOnly=yes -o ConnectTimeout=20 -o ForwardAgent=no -o ClearAllForwardings=yes \
             -i "$work/identity" "$dest" 'bash -s' <"$work/check" >"$work/out" 2>"$work/errors" || rc=$?
@@ -98,7 +114,7 @@ jobs:
           C93RXnXh3V9J/bkxxdeg8IhAM2kKKyAS6n96XAa3Q5AhAgMBAAE=
           -----END PUBLIC KEY-----
           PUB
-          grep -E '^CHECK [a-zA-Z0-9_ -]{3,210}$' "$work/out" > "$work/report"
+          grep -E '^CHECK [a-zA-Z0-9_ -]{3,220}$' "$work/out" > "$work/report"
           test "$(wc -l <"$work/report")" -eq 1
           openssl pkeyutl -encrypt -pubin -inkey "$work/report-public" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$work/report" -out "$work/sealed"
           echo "Compatibility report $(base64 -w0 "$work/sealed")"
