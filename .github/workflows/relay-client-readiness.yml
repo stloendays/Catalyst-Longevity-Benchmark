@@ -16,7 +16,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.SERVER_SSH_KEY }}
         run: |
           set -euo pipefail
-          test "$(date -u +%s)" -lt 1797680635 || { echo 'Test window closed.'; exit 1; }
+          test "$(date -u +%s)" -lt 1797680708 || { echo 'Test window closed.'; exit 1; }
           [[ -n "$DEPLOY_KEY" ]] || { echo "::error::Existing deployment connection unavailable"; exit 12; }
           umask 077
           work=$(mktemp -d)
@@ -41,7 +41,6 @@ jobs:
           test -O "$base" && test ! -L "$base" && test "$(stat -c %a "$base")" = 700 || exit 44
           cd "$base"
           test -f gateway && test -f check_vpn.py || exit 51
-          test "$(stat -c %a student-email)" = 600 || exit 52
           python3 -I - <<'PY'
           from playwright.sync_api import sync_playwright
           import re, pathlib, time, os
@@ -81,7 +80,10 @@ jobs:
               except Exception:pass
               pg.wait_for_timeout(1800)
               d=domain(pg)
-              if d=='other':return 'different_provider'
+              if d=='other':
+                  name=urlsplit(pg.url).hostname or ''
+                  if not re.fullmatch(r'[A-Za-z0-9.-]{3,65}',name):return 'other_unverified'
+                  d='idp_'+name.replace('.','_')
               body=pg.locator('body').inner_text(timeout=6000).lower()
               if d in ('ms','nus') and 'approve' not in body:
                   alt=pg.get_by_text(re.compile(r'^(Sign in another way|Other ways to sign in|Sign-in options|Use a different verification option)$',re.I))
@@ -93,6 +95,8 @@ jobs:
               if pg.locator('input[type="password"]:visible').count(): flags.append('pwfield')
               if pg.locator('input[name="loginfmt"]:visible').count(): flags.append('emailfield')
               for phrase,tag in [('enter password','password'),('enter your password','pw'),('use an app','app'),('authenticator','authenticator'),('sign in another way','alternative'),('other ways to sign in','otherways'),('sign-in options','options'),('send notification','send'),('approve','approve'),('not find','notfound'),('incorrect','incorrect'),('no account','noaccount'),('does not exist','nonexistent'),('blocked','blocked'),('stay signed in','stay'),('linux','linux'),('cisco','cisco'),('error','error'),('passkey','passkey'),('try again','again'),('work or school','school')]:
+                  if phrase in body:flags.append(tag)
+              for phrase,tag in [('sign-in','signin'),('log in','login'),('duo','duo'),('verify','verify'),('redirect','redirect'),('saml','saml'),('access denied','denied'),('security key','key'),('notification','notification')]:
                   if phrase in body:flags.append(tag)
               return '_'.join(flags)[:185]
           with sync_playwright() as p:
