@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# PyInstaller / native build outputs (spec files under build/ stay tracked)
+/dist/
+/dist_portable/
+/dist_single/
+/build/*
+!/build/*.spec
+/build-qt/
+CMakeUserPresets.json
+
+# Local secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+~$*
+.vscode/
+.idea/
